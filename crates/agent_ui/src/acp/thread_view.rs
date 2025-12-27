@@ -5,11 +5,15 @@ use acp_thread::{
 };
 use acp_thread::{AgentConnection, Plan};
 use action_log::{ActionLog, ActionLogTelemetry};
-use agent::{DbThreadMetadata, HistoryEntry, HistoryEntryId, HistoryStore, NativeAgentServer};
+use agent::{
+    AgentMessage, AgentMessageContent, DbThread, DbThreadMetadata, HistoryEntry, HistoryEntryId,
+    HistoryStore, Message, NativeAgentServer, UserMessage, UserMessageContent,
+};
 use agent_client_protocol::{self as acp, PromptCapabilities};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use agent_settings::{AgentProfileId, AgentSettings, CompletionMode};
 use anyhow::{Result, anyhow};
+use chrono::Utc;
 use arrayvec::ArrayVec;
 use audio::{Audio, Sound};
 use buffer_diff::BufferDiff;
@@ -324,6 +328,43 @@ struct LoadingView {
     _update_title_task: Task<anyhow::Result<()>>,
 }
 
+fn acp_thread_to_db(thread: &AcpThread, cx: &App) -> DbThread {
+    let mut messages = Vec::new();
+
+    for entry in thread.entries() {
+        let text = entry.to_markdown(cx);
+        match entry {
+            AgentThreadEntry::UserMessage(user_msg) => {
+                let id = user_msg.id.clone().unwrap_or_else(UserMessageId::new);
+                messages.push(Message::User(UserMessage {
+                    id,
+                    content: vec![UserMessageContent::Text(text)],
+                }));
+            }
+            AgentThreadEntry::AssistantMessage(_) | AgentThreadEntry::ToolCall(_) => {
+                messages.push(Message::Agent(AgentMessage {
+                    content: vec![AgentMessageContent::Text(text)],
+                    tool_results: Default::default(),
+                    reasoning_details: None,
+                }));
+            }
+        }
+    }
+
+    DbThread {
+        title: thread.title(),
+        messages,
+        updated_at: Utc::now(),
+        detailed_summary: None,
+        initial_project_snapshot: None,
+        cumulative_token_usage: Default::default(),
+        request_token_usage: Default::default(),
+        model: None,
+        completion_mode: None,
+        profile: None,
+    }
+}
+
 impl AcpThreadView {
     pub fn new(
         agent: Rc<dyn AgentServer>,
@@ -603,10 +644,20 @@ impl AcpThreadView {
                             );
                         });
 
+                        // Track thread in history (both new and resumed threads)
+                        let session_id = thread.read(cx).session_id().clone();
                         if let Some(resume) = resume_thread {
                             this.history_store.update(cx, |history, cx| {
                                 history.push_recently_opened_entry(
                                     HistoryEntryId::AcpThread(resume.id),
+                                    cx,
+                                );
+                            });
+                        } else {
+                            // For new threads, add to recently opened
+                            this.history_store.update(cx, |history, cx| {
+                                history.push_recently_opened_entry(
+                                    HistoryEntryId::AcpThread(session_id.clone()),
                                     cx,
                                 );
                             });
@@ -651,9 +702,26 @@ impl AcpThreadView {
                                 })
                             });
 
+                        // Set up save observer for thread persistence
+                        let history_store_for_save = this.history_store.clone();
+                        let session_id_for_save = session_id.clone();
+
                         let mut subscriptions = vec![
                             cx.subscribe_in(&thread, window, Self::handle_thread_event),
                             cx.observe(&action_log, |_, _, cx| cx.notify()),
+                            cx.observe(&thread, move |_, thread, cx| {
+                                let thread_ref = thread.read(cx);
+                                if thread_ref.entries().is_empty() {
+                                    return;
+                                }
+                                let db_thread = acp_thread_to_db(thread_ref, cx);
+                                history_store_for_save
+                                    .update(cx, |history, cx| {
+                                        history
+                                            .save_thread(session_id_for_save.clone(), db_thread, cx)
+                                            .detach_and_log_err(cx);
+                                    });
+                            }),
                         ];
 
                         let title_editor =
